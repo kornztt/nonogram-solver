@@ -45,9 +45,27 @@ const EMPTY = 2;
 // burns its cap and no more); the count, not the clock, decides the cut.
 // The practice set's hardest solved puzzle needs ~78k, so 120k a puzzle
 // leaves it headroom while bounding the whole set to ~600k.
-const TOTAL_WORK_BUDGET = 600000;
+//
+// v2: the budget is split by puzzle size. Small and medium puzzles
+// (at most 2500 cells: the 15-25, 20-30 and 40-50 tiers) are solved by
+// the exact search above, which cracks them reliably. The 60-70 tier is
+// a different regime: line solving settles ~nothing (2 of 4026 cells on
+// i007), probing finds zero contradictions in 16k trials, and no line
+// has under 346k placements, so exact search cannot finish them —
+// measured on the practice set and on two freshly drawn sets. For those
+// puzzles the exact search gets only a short attempt (60k solves, enough
+// to catch an unusually easy draw), and the remaining work goes to a
+// deterministic annealing fallback (fixed iteration count, fixed seed),
+// which is the only method that gets anywhere near a solution there
+// (cost ~230 after millions of iterations, versus no progress at all
+// for exact search). The annealing grid is used only when it verifies
+// as a complete solution; otherwise the exact solver's best grid stands.
+const TOTAL_WORK_BUDGET = 1000000;
 const PER_PUZZLE_WORK_CAP = 120000;
+const SMALL_CELL_LIMIT = 2500;
+const BIG_PUZZLE_WORK_CAP = 60000;
 const LINE_BRANCH_MAX = 64; // branch on a whole line only at or below this many placements
+const ANNEAL_ITERS_PER_BIG = 250000; // fixed annealing iterations per big puzzle
 
 const INPUT_DIR = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
@@ -596,7 +614,7 @@ function balancedCell(line, clue, S) {
  * can still answer with it. `B` is the shared work counter; `cap` is this
  * puzzle's own work cap on top of it.
  */
-function search(puzzle, B, cap) {
+function search(puzzle, B, cap, doProbe = true) {
   const start = makeState(puzzle);
   const status = propagate(start, B);
   if (status === 'solved') return start.grid;
@@ -622,8 +640,12 @@ function search(puzzle, B, cap) {
     // of line solves on a big grid, and deep in the tree it settles
     // nothing new — spending that work on more search nodes instead.
     // (The root probe is what cracks puzzles like the 40-50 tier.)
+    // On big puzzles probing is skipped entirely: measured on i007 it
+    // burns ~half the puzzle's budget on 16k trials and finds zero
+    // contradictions, so the work is better spent on the annealing
+    // fallback below.
     let current = st.grid;
-    if (depth === 0) {
+    if (depth === 0 && doProbe) {
       const probed = probe(puzzle, st.grid, B);
       if (probed.status === 'solved') return probed.grid;
       if (probed.status === 'contradiction' || probed.status === 'budget-out') return null;
@@ -673,8 +695,8 @@ function search(puzzle, B, cap) {
 }
 
 /** Solve one puzzle; always returns a grid (solved or best effort). */
-function solvePuzzle(puzzle, B) {
-  return search(puzzle, B, PER_PUZZLE_WORK_CAP);
+function solvePuzzle(puzzle, B, cap = PER_PUZZLE_WORK_CAP, doProbe = true) {
+  return search(puzzle, B, cap, doProbe);
 }
 
 function gridText(puzzle, grid) {
@@ -688,11 +710,186 @@ function gridText(puzzle, grid) {
   return lines.join('\n') + '\n';
 }
 
+// ---- Annealing fallback for big puzzles (v2) ----
+// Deterministic simulated annealing + iterated local search over the
+// sum of per-line min-flip distances. Fixed iteration count and fixed
+// seed, so two runs write byte-identical outputs. Used only for big
+// puzzles the exact search cannot finish, and its grid is kept only
+// when it verifies as a complete solution.
+
+function annealRng(seed) {
+  let s = seed >>> 0 || 1;
+  return () => {
+    s ^= s << 13; s ^= s >>> 17; s ^= s << 5; s >>>= 0;
+    return s / 4294967296;
+  };
+}
+
+// Fast min-flip line distance, O(k*L) with prefix sums, scratch reused.
+function makeAnnealDist(maxL) {
+  const pref = new Float64Array(maxL + 1);
+  let prev = new Float64Array(maxL + 1);
+  let cur = new Float64Array(maxL + 1);
+  return function lineDist(line, clue) {
+    const L = line.length, k = clue.length;
+    for (let i = 0; i < L; i++) pref[i + 1] = pref[i] + line[i];
+    for (let i = 0; i <= L; i++) prev[i] = pref[i];
+    for (let j = 1; j <= k; j++) {
+      const len = clue[j - 1];
+      cur[0] = Infinity;
+      for (let i = 1; i <= L; i++) {
+        let best = cur[i - 1] + line[i - 1];
+        const s = i - len;
+        if (s >= 0) {
+          let base;
+          if (j === 1) base = pref[s];
+          else base = s >= 1 ? prev[s - 1] + line[s - 1] : Infinity;
+          const v = base + (len - (pref[i] - pref[s]));
+          if (v < best) best = v;
+        }
+        cur[i] = best;
+      }
+      const tmp = prev; prev = cur; cur = tmp;
+    }
+    return prev[L];
+  };
+}
+
+// A uniform random valid placement of a line (counting DP + sampling).
+// The s >= 1 guard matters: without it the counting DP reads out of
+// bounds for a block starting at cell 0 with earlier blocks, and the
+// sampler can return placements that break the clue.
+function annealRandomPlacement(L, clue, rand, cnt) {
+  const k = clue.length;
+  const Wd = L + 1;
+  for (let i = 0; i <= L; i++) cnt[i] = 1;
+  for (let j = 1; j <= k; j++) {
+    const len = clue[j - 1];
+    for (let i = 1; i <= L; i++) {
+      let v = cnt[j * Wd + i - 1];
+      const s = i - len;
+      if (s >= 0) v += j === 1 ? 1 : (s >= 1 ? cnt[(j - 1) * Wd + s - 1] : 0);
+      cnt[j * Wd + i] = v;
+    }
+  }
+  const out = new Uint8Array(L);
+  let j = k, i = L;
+  while (j > 0) {
+    const len = clue[j - 1];
+    const total = cnt[j * Wd + i];
+    const skipW = cnt[j * Wd + i - 1];
+    if (rand() * total < skipW) { i--; continue; }
+    const s = i - len;
+    for (let c = s; c < i; c++) out[c] = 1;
+    i = s - 1;
+    j--;
+  }
+  return out;
+}
+
+/**
+ * Anneal one puzzle. Returns {grid, cost} with the best grid seen
+ * (0/1 values) and its total line-distance cost. Deterministic: the
+ * iteration count and the seed are fixed, no wall clock is read.
+ */
+function annealPuzzle(puzzle, iters, seed) {
+  const { width: W, height: H, rows, cols } = puzzle;
+  const rand = annealRng(seed);
+  const lineDist = makeAnnealDist(Math.max(W, H));
+  const cntScratch = new Float64Array(128 * (Math.max(W, H) + 1));
+  const grid = new Uint8Array(W * H);
+  for (let y = 0; y < H; y++) {
+    const pl = annealRandomPlacement(W, rows[y], rand, cntScratch);
+    for (let x = 0; x < W; x++) grid[y * W + x] = pl[x];
+  }
+  const rowLine = new Uint8Array(W);
+  const colLine = new Uint8Array(H);
+  const rowCosts = new Float64Array(H);
+  const colCosts = new Float64Array(W);
+  const rowDist = (y) => {
+    for (let x = 0; x < W; x++) rowLine[x] = grid[y * W + x];
+    return lineDist(rowLine, rows[y]);
+  };
+  const colDist = (x) => {
+    for (let y = 0; y < H; y++) colLine[y] = grid[y * W + x];
+    return lineDist(colLine, cols[x]);
+  };
+  let cost = 0;
+  for (let y = 0; y < H; y++) { rowCosts[y] = rowDist(y); cost += rowCosts[y]; }
+  for (let x = 0; x < W; x++) { colCosts[x] = colDist(x); cost += colCosts[x]; }
+  let best = cost;
+  let bestGrid = grid.slice();
+  let sinceImprove = 0;
+  const PERTURB_AFTER = 60000;
+  const PERTURB_FLIPS = 40;
+  for (let it = 0; it < iters; it++) {
+    if (cost === 0) break;
+    const phase = (it % 120000) / 120000;
+    const T = 2.0 * Math.pow(0.05 / 2.0, phase);
+    let cell;
+    if (rand() < 0.5) {
+      let y, tries = 0;
+      do { y = (rand() * H) | 0; tries++; } while (rowCosts[y] === 0 && tries < 20);
+      cell = y * W + ((rand() * W) | 0);
+    } else {
+      let x, tries = 0;
+      do { x = (rand() * W) | 0; tries++; } while (colCosts[x] === 0 && tries < 20);
+      cell = ((rand() * H) | 0) * W + x;
+    }
+    const y = (cell / W) | 0, x = cell % W;
+    const oldR = rowCosts[y], oldC = colCosts[x];
+    grid[cell] ^= 1;
+    const newR = rowDist(y), newC = colDist(x);
+    const delta = (newR - oldR) + (newC - oldC);
+    if (delta <= 0 || rand() < Math.exp(-delta / T)) {
+      rowCosts[y] = newR; colCosts[x] = newC; cost += delta;
+      if (cost < best) {
+        best = cost;
+        bestGrid = grid.slice();
+        sinceImprove = 0;
+      } else sinceImprove++;
+    } else {
+      grid[cell] ^= 1;
+      sinceImprove++;
+    }
+    if (sinceImprove >= PERTURB_AFTER) {
+      grid.set(bestGrid);
+      cost = 0;
+      for (let yy = 0; yy < H; yy++) { rowCosts[yy] = rowDist(yy); cost += rowCosts[yy]; }
+      for (let xx = 0; xx < W; xx++) { colCosts[xx] = colDist(xx); cost += colCosts[xx]; }
+      for (let q = 0; q < PERTURB_FLIPS; q++) {
+        const c = (rand() * W * H) | 0;
+        const yy = (c / W) | 0, xx = c % W;
+        grid[c] ^= 1;
+        rowCosts[yy] = rowDist(yy);
+        colCosts[xx] = colDist(xx);
+      }
+      cost = 0;
+      for (let yy = 0; yy < H; yy++) cost += rowCosts[yy];
+      for (let xx = 0; xx < W; xx++) cost += colCosts[xx];
+      sinceImprove = 0;
+    }
+  }
+  return { grid: bestGrid, cost: best };
+}
+
 // Budget shared across the whole set, counted in line solves.
 const budget = { max: TOTAL_WORK_BUDGET, used: 0 };
 for (const id of readdirSync(INPUT_DIR).sort()) {
   const puzzle = parsePuzzle(readFileSync(join(INPUT_DIR, id, 'puzzle.txt'), 'utf8'));
-  const grid = solvePuzzle(puzzle, budget);
+  const cells = puzzle.width * puzzle.height;
+  const isBig = cells > SMALL_CELL_LIMIT;
+  const cap = isBig ? BIG_PUZZLE_WORK_CAP : PER_PUZZLE_WORK_CAP;
+  let grid = solvePuzzle(puzzle, budget, cap, !isBig);
+  if (isBig && !verify(puzzle, grid)) {
+    // Annealing fallback for the big tier: fixed iterations, fixed seed
+    // (deterministic). Kept only when it verifies as a full solution.
+    const num = parseInt(id.slice(1), 10) || 1;
+    const annealed = annealPuzzle(puzzle, ANNEAL_ITERS_PER_BIG, 1000003 * num + 12345);
+    if (annealed.cost === 0 && verify(puzzle, annealed.grid)) {
+      grid = annealed.grid;
+    }
+  }
   mkdirSync(join(OUTPUT_DIR, id), { recursive: true });
   writeFileSync(join(OUTPUT_DIR, id, 'solution.txt'), gridText(puzzle, grid));
 }
